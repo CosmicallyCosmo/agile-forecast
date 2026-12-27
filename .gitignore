@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+*.egg-info/
+
+# Inputs, trained models, output, and anything fetched to compare against.
+data/
+bundles/
+out/
+private/
+.env
