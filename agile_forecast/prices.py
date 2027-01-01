@@ -33,7 +33,7 @@ REGIONS = tuple(IMPORT_FACTORS)
 
 # Each applies from midnight in London on its date.
 SHIFTS = (("2000-01-01", 0.0), ("2026-04-01", -3.34))
-VAT = (("2000-01-01", 0.05), ("2026-10-01", 0.0))
+VAT = (("2000-01-01", 0.05), ("2026-10-01", 0.0), ("2027-07-01", 0.05))
 
 # The most Agile charges, without VAT.
 CAP = 95.23

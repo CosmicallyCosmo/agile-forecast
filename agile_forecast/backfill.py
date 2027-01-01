@@ -11,8 +11,8 @@ import time
 import numpy as np
 import pandas as pd
 
-from . import agilepredict, continent, model, sources
-from .archive import run_moments
+from . import agilepredict, continent, model, residual, sources
+from .archive import WEATHER_SETTLED, run_moments
 from .prices import LONDON
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,10 @@ PAUSE_S = 0.5
 # Open-Meteo counts a request by how much it asks for, and allows so many a minute. A month of weather by age, at all
 # the places of the continent, asks for a lot.
 WEATHER_PAUSE_S = 15
+# The weather by place, of three models, asks for far more. So a year takes two hours, and most of what is allowed in a day.
+PLACE_PAUSE_S = 260
+# Britain's figures come out at the end of their half hour, and France's within an hour: see FRENCH_DELAY.
+BRITISH_DELAY = pd.Timedelta(hours=1)
 
 
 def issue_time(stamp, first_start):
@@ -148,7 +152,11 @@ def gas(archive, since, until):
 
 
 def capacity(archive, since):
-    for published, release in sources.capacity_since(since).groupby("published"):
+    """Only NESO's. For the days since it stopped there is what each run kept of Elexon's."""
+    issues = sources.capacity_since(since)
+    if issues.empty:
+        log.warning("NESO has published no capacity since %s", since.date())
+    for published, release in issues.groupby("published"):
         known = pd.Timestamp(f"{published} {CAPACITY_HOUR}:00", tz=LONDON)
         archive.add_capacity(known, release.set_index("day")["capacity"].to_dict())
 
@@ -270,6 +278,66 @@ def continent_alone(archive, since, until):
     german_forecasts(archive, since, until)
 
 
+def residual_load(archive, since, until):
+    """What France and Britain used, less wind, and in France sun. France's older figures have been revised."""
+    since, until = since.tz_localize("UTC"), min((until + pd.Timedelta("1D")).tz_localize("UTC"), pd.Timestamp.now(tz="UTC").floor("s"))
+    for dataset in (sources.FRANCE_NOW, sources.FRANCE_BEFORE):
+        try:
+            load = sources.french_residual_load(since, until, dataset)
+            archive.add_residual_load("fr", load.index + FRENCH_DELAY, load)
+        except sources.SourceError as error:
+            log.warning("%s: %s", dataset, error)
+        time.sleep(PAUSE_S)
+    for first in pd.date_range(since, until, freq="27D"):
+        load = sources.british_residual_load(first, min(first + pd.Timedelta("27D"), until))
+        archive.add_residual_load("gb", load.index + BRITISH_DELAY, load)
+        time.sleep(PAUSE_S)
+    log.info("residual load of France and Britain until %s", until)
+
+
+def residual_forecasts(archive, since, until, chunk="27D", bank_holidays=None):
+    """What residual.py would have said at each run of the past, from the weather by place and the loads that were public then.
+
+    As with Germany's in `german_forecasts`, the models are made at the first run of each month and serve the month. They
+    take what there is to learn from, down to continent.MIN_DAYS, or there would be nothing in the first year.
+    """
+    holidays = sources.bank_holidays() if bank_holidays is None else bank_holidays
+    models, month, first = {}, None, since
+    runs = pd.DatetimeIndex(archive.run_times(since.tz_localize("UTC"), (until + pd.Timedelta("1D")).tz_localize("UTC")))
+    while first <= until:
+        last = min(first + pd.Timedelta(chunk), until)
+        days = {"start_date": f"{first:%Y-%m-%d}", "end_date": f"{min(last + pd.Timedelta('8D'), until + pd.Timedelta('1D')):%Y-%m-%d}"}
+        newest, *by_age = place_weather_by_age(days)
+        # The weather to learn from runs up to the next chunk's, and only what had settled by now.
+        settled = newest[newest.index + WEATHER_SETTLED <= pd.Timestamp.now(tz="UTC")]
+        archive.add_place_weather(settled.index + WEATHER_SETTLED, settled)
+        for moment in runs[(runs >= first.tz_localize("UTC")) & (runs < (last + pd.Timedelta("1D")).tz_localize("UTC"))]:
+            if f"{moment:%Y-%m}" != month:
+                models, month = {}, f"{moment:%Y-%m}"
+            fitted = residual.fit(archive, moment, holidays, continent.MIN_DAYS, [area for area in residual.AREAS if area not in models])
+            if fitted:
+                models |= fitted
+                log.info("new models from %s: %s", moment, ", ".join(fitted))
+            residual.keep_forecast(archive, moment, weather_as_of(by_age, moment), holidays, models)
+        first = last + pd.Timedelta("1D")
+
+
+def place_weather_by_age(days):
+    """The newest there was of each half hour, and what was forecast 1 to 7 days before it. In two requests, with a pause after each."""
+    tables = []
+    for suffixes in (["", *(f"_previous_day{age}" for age in range(1, 4))], [f"_previous_day{age}" for age in range(4, 8)]):
+        tables += sources.place_weather(days, PREVIOUS_RUNS, suffixes)
+        time.sleep(PLACE_PAUSE_S)
+    return tables
+
+
+def residual_alone(archive, since, until):
+    """For an archive that has the rest, Germany's load included."""
+    since, until = pd.Timestamp(since), pd.Timestamp(until)
+    residual_load(archive, since, until)
+    residual_forecasts(archive, since, until)
+
+
 def backfill(archive, since, until):
     since, until = pd.Timestamp(since), pd.Timestamp(until)
     archive.add_agile(sources.agile_without_vat(since.tz_localize("UTC"), (until + pd.Timedelta("2D")).tz_localize("UTC")))
@@ -285,3 +353,5 @@ def backfill(archive, since, until):
     embedded(archive, since, until)
     german_load(archive, since)
     german_forecasts(archive, since, until)
+    if model.RESIDUAL:
+        residual_alone(archive, since, until)

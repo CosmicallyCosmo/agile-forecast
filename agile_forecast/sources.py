@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 import numpy as np
 import pandas as pd
@@ -70,7 +71,7 @@ def get(url, params=None, tries=3, timeout=60, body=None):
             problem = f"{error.code} {error.read()[:200]!r}"
             if error.code < 500 and error.code != 429:
                 break
-        except (OSError, http.client.HTTPException, EOFError) as error:
+        except (OSError, http.client.HTTPException, EOFError, zlib.error) as error:
             problem = repr(error)
         if attempt < tries:
             time.sleep(5 * attempt)
@@ -86,12 +87,17 @@ def get_json(url, params=None, **options):
         raise SourceError(f"{url} did not send JSON") from error
 
 
-def neso_table(resource, limit=32000):
+def neso_table(resource, limit=32000, **options):
     """All rows of a NESO table."""
-    result = get_json(f"{NESO}/api/3/action/datastore_search", {"resource_id": resource, "limit": limit})["result"]
+    result = get_json(f"{NESO}/api/3/action/datastore_search", {"resource_id": resource, "limit": limit}, **options)["result"]
     if result["total"] > len(result["records"]):
         raise SourceError(f"{resource} has {result['total']} rows, more than expected")
     return pd.DataFrame(result["records"])
+
+
+def neso_changed(resource, **options):
+    """When NESO last wrote a table. NaT if it doesn't say."""
+    return pd.Timestamp(get_json(f"{NESO}/api/3/action/resource_show", {"id": resource}, **options)["result"].get("last_modified"), tz="UTC")
 
 
 def neso_sql(sql):
@@ -187,20 +193,85 @@ def far_demand_now():
 
 
 def parse_capacity(rows):
-    """What could be generated or imported at the day's peak, beyond the reserve, by the day it was published and the day it is for."""
+    """What could be generated or imported at the day's peak, beyond the reserve, by the day it was published and the day it is for.
+
+    `level` is the part of it that Elexon's figures lack: see `elexon_capacity`. NESO's answer has no columns when it has no rows.
+    """
+    if rows.empty:
+        return pd.DataFrame(columns=["published", "day", "capacity", "level"])
     rows = rows.rename(columns=lambda name: re.sub(r"\s+", " ", name.replace("I/C", "IC")).strip())
     number = lambda name: pd.to_numeric(rows[name], errors="coerce")
+    level = number("Maximum IC Import") - number("Constrained Plant").fillna(0)
     return pd.DataFrame(
         {
             "published": rows["Publish Date"].astype(str).str[:10],
             "day": rows["Date"].astype(str).str[:10],
-            "capacity": number("Generator Availability") + number("Maximum IC Import") - number("OPMR total") - number("Constrained Plant").fillna(0),
+            "capacity": number("Generator Availability") - number("OPMR total") + level,
+            "level": level,
         }
     ).dropna()
 
 
 def capacity_since(day):
     return parse_capacity(neso_sql(f"SELECT * FROM \"{OPMR}\" WHERE \"Publish Date\" >= '{pd.Timestamp(day):%Y-%m-%d}'"))
+
+
+def capacity_latest(issues=30):
+    """The newest issues, however old they are. There is one a day, of 13 or 14 days."""
+    return parse_capacity(neso_sql(f'SELECT * FROM "{OPMR}" ORDER BY "Publish Date" DESC LIMIT {14 * issues}'))
+
+
+def parse_elexon_capacity(surplus, demand, now):
+    """NESO's figure less its `level`, by day.
+
+    NESO's surplus is what is available less the reserve and the peak demand, so the surplus and the peak demand together
+    are what is available less the reserve. Elexon has both, but not what the cables can bring nor the plant that the
+    grid can't take power from.
+    """
+    parts = []
+    for rows, column in ((surplus, "surplus"), (demand, "nationalDemand")):
+        # The surplus comes out every hour and the demand at 14:45.
+        rows = rows[pd.to_datetime(rows["publishTime"], utc=True) > now - pd.Timedelta("2D")]
+        parts.append(pd.Series(pd.to_numeric(rows[column], errors="coerce").to_numpy(), index=rows["forecastDate"].astype(str).str[:10].to_numpy(), dtype=float))
+    both = (parts[0] + parts[1]).dropna()
+    if both.empty:
+        raise SourceError("Elexon has no recent surplus and peak demand")
+    return both
+
+
+def elexon_capacity(now):
+    return parse_elexon_capacity(*(pd.DataFrame(_elexon(f"forecast/{name}/daily", {})) for name in ("surplus", "demand")), now)
+
+
+def _by_day(rows, names, figures):
+    """What a table of NESO's says of each name and day, in megawatts."""
+    days = pd.to_datetime(rows["Date"]).dt.strftime("%Y-%m-%d")
+    table = pd.DataFrame({"name": rows[names].astype(str), "day": days, "mw": pd.to_numeric(rows[figures], errors="coerce")}).dropna()
+    if table.empty:
+        raise SourceError("the table has no figures")
+    return {(row.name, row.day): float(row.mw) for row in table.itertuples(index=False)}
+
+
+def parse_downward_margin(rows):
+    """How far the least demand of each day, 2 to 14 days ahead, is above what can't be turned down. `1B` is overnight and `3B` in the afternoon.
+
+    NESO's name of it is the negative reserve active power margin. Its column is named after the area.
+    """
+    [figures] = [name for name in rows if name.startswith("MW away from risk")]
+    return _by_day(rows, "CP", figures)
+
+
+def parse_wind_farms(rows):
+    """What each wind farm could give in enough wind, by day, 2 to 14 days ahead."""
+    return _by_day(rows, "BMU_ID", "MW")
+
+
+# What NESO publishes of the days to come and keeps no old copies of. No model uses it yet: run.py keeps it, so that it can be tested one day.
+KEPT = {
+    "downward_margin": ("4c391daa-14e2-4991-a476-5539033ebb3d", parse_downward_margin),
+    "downward_margin_scotland": ("c2861f81-b400-4456-870e-d51a4b530331", parse_downward_margin),
+    "wind_farms": ("7aa508eb-36f5-4298-820f-2fa6745ae2e7", parse_wind_farms),
+}
 
 
 def parse_availability(rows):
@@ -388,7 +459,115 @@ def continental_weather_now():
     return continental_weather({"forecast_days": 16})[0]
 
 
-# ------------------------------------------------------------ Germany
+# What residual.py learns the residual load of Germany, France and Britain from: wind where the turbines stand, sun where the
+# panels are, warmth where people live. The Low Countries and Denmark count with Germany, as in CONTINENT.
+PLACES = {
+    "de_nw": (53.0, 8.0, "wind"),
+    "de_sh": (54.4, 9.2, "wind"),
+    "de_bight": (54.4, 6.6, "wind"),
+    "de_baltic": (54.6, 13.2, "wind"),
+    "de_east": (52.3, 12.5, "wind sun temp"),
+    "de_mid": (51.3, 10.0, "wind sun"),
+    "de_ruhr": (51.4, 7.2, "temp sun"),
+    "de_sw": (48.9, 9.0, "sun temp"),
+    "de_bav": (48.4, 11.7, "sun temp"),
+    "de_ham": (53.55, 10.0, "temp"),
+    "de_fra": (50.1, 8.7, "temp"),
+    "de_nl": (52.2, 5.3, "wind sun temp"),
+    "de_nl_sea": (52.9, 4.0, "wind"),
+    "de_be": (50.8, 4.4, "sun temp"),
+    "de_be_sea": (51.6, 2.9, "wind"),
+    "de_dk_w": (56.0, 8.6, "wind"),
+    "fr_paris": (48.85, 2.35, "temp"),
+    "fr_lyon": (45.76, 4.84, "temp"),
+    "fr_west": (47.3, -1.5, "temp wind"),
+    "fr_north": (49.8, 2.8, "wind"),
+    "fr_south": (43.9, 2.0, "sun temp wind"),
+    "gb_dogger": (54.9, 1.9, "wind"),
+    "gb_hornsea": (53.9, 1.8, "wind"),
+    "gb_anglia": (52.2, 2.5, "wind"),
+    "gb_thames": (51.6, 1.5, "wind"),
+    "gb_moray": (58.2, -2.8, "wind"),
+    "gb_forth": (56.3, -2.2, "wind"),
+    "gb_irish": (53.8, -3.6, "wind"),
+    "gb_borders": (55.5, -3.8, "wind"),
+    "gb_highland": (57.3, -4.5, "wind"),
+    "gb_wales": (52.4, -3.6, "wind"),
+    "gb_south": (51.3, -1.0, "sun temp"),
+    "gb_mid": (52.6, -1.5, "sun temp"),
+    "gb_sw": (50.8, -3.5, "sun"),
+    "gb_east": (52.5, 0.5, "sun wind"),
+    "gb_london": (51.5, -0.1, "temp"),
+    "gb_manc": (53.5, -2.2, "temp sun"),
+    "gb_glasgow": (55.9, -4.2, "temp"),
+}
+PLACE_QUANTITIES = {"wind": "wind_speed_100m", "sun": "shortwave_radiation", "temp": "temperature_2m"}
+PLACE_COLUMNS = [f"{name}_{quantity}" for name, (_, _, quantities) in PLACES.items() for quantity in quantities.split()]
+# Europe's, America's and Germany's. Their mean is nearer to what happens than any of them. ICON's ends after 7 days.
+WEATHER_MODELS = ("ecmwf_ifs025", "gfs_global", "icon_global")
+
+
+def place_weather(params, url=OPEN_METEO, suffixes=("",)):
+    """PLACE_COLUMNS by half hour for each suffix, from one request. Each is the mean of those of WEATHER_MODELS that have a figure.
+
+    Wind is the share of its power that a turbine makes, as a mean of wind speeds would hide one model's calm in another's storm.
+    """
+    where = {"latitude": ",".join(str(north) for north, _, _ in PLACES.values()), "longitude": ",".join(str(east) for _, east, _ in PLACES.values())}
+
+    def ask(models):
+        # With one model the names in the answer have no model in them.
+        endings = [f"_{name}" for name in models] if len(models) > 1 else [""]
+        asked = {"hourly": ",".join(name + suffix for suffix in suffixes for name in PLACE_QUANTITIES.values()), "models": ",".join(models)}
+        answer = get_json(url, asked | where | {"wind_speed_unit": "ms", "timeformat": "unixtime", "timezone": "UTC"} | params)
+        try:
+            if len(answer) != len(PLACES):
+                raise SourceError("Open-Meteo sent an unexpected shape: not as many places as were asked for")
+            return [[_by_place(answer, suffix + ending) for ending in endings] for suffix in suffixes]
+        except (LookupError, TypeError, ValueError) as error:
+            raise SourceError("Open-Meteo sent an unexpected shape") from error
+
+    try:
+        tables = ask(WEATHER_MODELS)
+    except SourceError as error:
+        # It refuses the whole request if it has no such model any more.
+        if error.status != 400:
+            raise
+        answers = []
+        for name in WEATHER_MODELS:
+            try:
+                answers.append(ask([name]))
+            except SourceError as alone:
+                if alone.status != 400:
+                    raise
+        if not answers:
+            raise
+        tables = [[table for answer in answers for table in answer[position]] for position in range(len(suffixes))]
+    means = [pd.concat(models).groupby(level=0).mean() for models in tables]
+    if means[0].isna().all(axis=None):
+        raise SourceError("Open-Meteo has no weather from any of the models")
+    return means
+
+
+def _by_place(answer, ending):
+    """What one weather model said, from the figures whose names end with its own. Empty where it says nothing."""
+    index = pd.DatetimeIndex(pd.to_datetime(answer[0]["hourly"]["time"], unit="s", utc=True), name="start")
+    columns = {}
+    for (name, (_, _, quantities)), place in zip(PLACES.items(), answer):
+        for quantity in quantities.split():
+            columns[f"{name}_{quantity}"] = place["hourly"].get(PLACE_QUANTITIES[quantity] + ending, float("nan"))
+    frame = half_hourly(pd.DataFrame(columns, index=index, dtype=float))
+    for name in frame:
+        if name.endswith("_wind"):
+            frame[name] = np.where(frame[name].isna(), float("nan"), wind_capacity_factor(frame[name]))
+    return frame
+
+
+def place_weather_now():
+    """Of the last 3 days too, as the newest runs have them. A run learns from those, so days without a run leave no gap."""
+    return place_weather({"past_days": 3, "forecast_days": 16})[0]
+
+
+# ------------------------------------------------------------ Germany, and its neighbours' residual load
 
 
 def parse_smard(answer):
@@ -422,6 +601,31 @@ def german_residual_load(since, pause=0):
     if not len(load):
         raise SourceError("SMARD has no residual load for that time")
     return load
+
+
+def french_residual_load(since, until, dataset=FRANCE_NOW):
+    """What France used less what its wind and sun made, in MW by the half hour, from RTE by way of ODRE."""
+    where = f"consommation is not null and eolien is not null and solaire is not null and date_heure >= '{_stamp(since)}' and date_heure < '{_stamp(until)}'"
+    rows = get_json(f"{ODRE}/{dataset}/exports/json", {"select": "date_heure,consommation,eolien,solaire", "where": where}, timeout=120)
+    if not rows:
+        raise SourceError("RTE has no demand for that time")
+    index = pd.DatetimeIndex(pd.to_datetime([row["date_heure"] for row in rows], utc=True), name="start")
+    mw = pd.Series([float(row["consommation"]) - float(row["eolien"]) - float(row["solaire"]) for row in rows], index=index)
+    # It has quarters of an hour too, of late.
+    return mw[~mw.index.duplicated() & (mw.index.minute % 30 == 0)].sort_index()
+
+
+def british_residual_load(since, until):
+    """What Britain used less what its metered wind farms made, in MW by the half hour, from Elexon. 28 days at most."""
+    days = {"settlementDateFrom": f"{pd.Timestamp(since).tz_convert(LONDON):%Y-%m-%d}", "settlementDateTo": f"{pd.Timestamp(until).tz_convert(LONDON):%Y-%m-%d}"}
+    by_start = lambda rows, column: pd.Series([float(row[column]) for row in rows], index=pd.to_datetime([row["startTime"] for row in rows], utc=True)).groupby(level=0).last()
+    demand = by_start(_elexon("demand/outturn", days), "initialDemandOutturn")
+    wind = by_start(get_json(f"{ELEXON}/datasets/FUELHH/stream", [*days.items(), ("fuelType", "WIND")]), "generation")
+    mw = (demand - wind).dropna().rename_axis("start")
+    mw = mw[(mw.index >= since) & (mw.index < until)]
+    if not len(mw):
+        raise SourceError("Elexon has no demand and wind for that time")
+    return mw
 
 
 # ------------------------------------------------------------ gas
@@ -481,6 +685,36 @@ def national_gas(first, last):
     """The system average price of each gas day between two, as far as they are out. Asked once."""
     days = {"fromDate": f"{first:%Y-%m-%d}", "toDate": f"{last:%Y-%m-%d}"}
     return parse_national_gas(get_json(NATIONAL_GAS, body={**days, "publicationIds": ["PUBOB603"], "latestValue": "Y"}, tries=1, timeout=20))
+
+
+# The mean of a day's trades by each hour has been seen to come out at 08:45 UTC the day after, three hours before the price of the day.
+GAS_SO_FAR_OUT = pd.Timedelta(hours=32, minutes=45)
+# About one of these in 140 has lost its first digit, or has a wrong one, and on 4 days of 740 that was the last. No true
+# one was further than 9% from the middle one of its day.
+GAS_SO_FAR_NEAR = 0.15
+# No day had fewer than 9. With one or two, a wrong one can't be told.
+GAS_SO_FAR_LEAST = 3
+
+
+def parse_national_gas_so_far(answer, day):
+    """The last of a day's means by the hour, in p/kWh, that is near the middle one. Its price for the day is mostly within 1% of it."""
+    try:
+        [found] = answer
+        rows = sorted((row["applicableAt"], float(row["value"])) for row in found["publications"] if row["applicableFor"][:10] == day)
+    except (LookupError, TypeError, ValueError) as error:
+        raise SourceError("National Gas sent prices by the hour in an unexpected shape") from error
+    prices = pd.Series([price for _, price in rows if price > 0], dtype=float)
+    near = prices[(prices / prices.median() - 1).abs() <= GAS_SO_FAR_NEAR]
+    if len(rows) < GAS_SO_FAR_LEAST or not len(near):
+        raise SourceError(f"National Gas has no price by the hour to go by for {day}")
+    return float(near.iloc[-1])
+
+
+def national_gas_so_far(day):
+    """What yesterday's gas cost, before its price of the day is out. Asked once."""
+    day = f"{day:%Y-%m-%d}"
+    body = {"fromDate": day, "toDate": day, "publicationIds": ["PUBOB47"], "latestValue": "N"}
+    return parse_national_gas_so_far(get_json(NATIONAL_GAS, body=body, tries=1, timeout=20), day)
 
 
 # ------------------------------------------------------------ the grid

@@ -13,7 +13,7 @@ class Remade:
 
     def __init__(self, archive, bank_holidays, cache=None):
         self.archive, self.bank_holidays, self.cache = archive, bank_holidays, {} if cache is None else cache
-        self.raw = {}
+        self.raw, self.ways = {}, {}
 
     def model(self, moment):
         """What the model said, before the last miss was carried forward and known prices put in. None without the inputs."""
@@ -21,7 +21,7 @@ class Remade:
             frame, self.raw[moment] = model.inputs(self.archive, moment), None
             if frame is not None:
                 trained = model.train(self.archive, moment, frame, self.bank_holidays, past=True, cache=self.cache)
-                self.raw[moment] = model.predict(trained, frame, self.bank_holidays, moment)
+                self.raw[moment], self.ways[moment] = model.predict(trained, frame, self.bank_holidays, moment), model.way(trained)
         return self.raw[moment]
 
     def _earlier(self, first, last):
@@ -33,7 +33,7 @@ class Remade:
     def shown(self, moment):
         """What the site would have shown. None without the inputs."""
         fc = self.model(moment)
-        return None if fc is None else model.finish(fc, *model.known_prices(self.archive, moment, past=True), self._earlier)
+        return None if fc is None else model.finish(fc, *model.known_prices(self.archive, moment, past=True), self._earlier, moment)
 
 
 def replay(archive, moments, bank_holidays):

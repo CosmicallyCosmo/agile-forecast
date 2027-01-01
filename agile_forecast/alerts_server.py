@@ -1,7 +1,7 @@
 """`alerts-serve`: where the site says who wants alerts, and which.
 
     GET    /alerts/key    this server's public key, for the browser to subscribe with
-    PUT    /alerts        a subscription, its region, threshold and choices. A new one is sent a first message
+    PUT    /alerts        a subscription, its region, tariff, threshold and choices. A new one is sent a first message
     POST   /alerts/find   what is kept for an endpoint
     DELETE /alerts        forgets an endpoint
 
@@ -20,9 +20,9 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import webpush
-from .alerts import known_until, pence, server_key
+from .alerts import pence, server_key, shown
 from .published import REGIONS
-from .subscribers import MOST, Full, Subscribers
+from .subscribers import AGILE, MOST, TARIFFS, Full, Subscribers
 
 PORT = 8091
 LARGEST = 4096
@@ -77,13 +77,17 @@ def settings(found):
     region, below, choices = found.get("region"), found.get("below"), {name: found.get(name) for name in CHOICES}
     if not isinstance(region, str) or region not in REGIONS or not all(isinstance(choice, bool) for choice in choices.values()):
         raise Refused(400)
+    # The site from before there was a choice does not say, and a browser may still have that one.
+    tariff = found.get("tariff")
+    if "tariff" in found and (not isinstance(tariff, str) or tariff not in TARIFFS):
+        raise Refused(400)
     soon = found.get("soon")
     if isinstance(soon, bool) or not isinstance(soon, int) or soon not in SOON:
         raise Refused(400)
     # An infinite number, or one that is not a number, is not within it either.
     if isinstance(below, bool) or not isinstance(below, int | float) or not abs(below) <= HIGHEST or round(below, 1) != below:
         raise Refused(400)
-    return {"region": region, "below": below + 0.0, **choices, "soon": soon}
+    return {"region": region, "tariff": tariff, "below": below + 0.0, **choices, "soon": soon}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,18 +154,21 @@ class Handler(BaseHTTPRequestHandler):
     def put(self):
         found = self.body()
         address, wanted = subscription(found.get("subscription")), settings(found)
-        if self.server.subscribers.find(address[0]) is None:
-            self.welcome(address, wanted["below"])
-        self.server.subscribers.put(*address, wanted, known_until(self.server.public, wanted["region"], int(time.time())))
+        before = self.server.subscribers.find(address[0])
+        wanted["tariff"] = wanted["tariff"] or (before.tariff if before else AGILE)
+        if before is None:
+            self.welcome(address, wanted)
+        self.server.subscribers.put(*address, wanted, shown(self.server.public, wanted["region"], wanted["tariff"], int(time.time())))
         self.answer(204)
 
-    def welcome(self, address, below):
+    def welcome(self, address, wanted):
         if self.server.subscribers.count() >= MOST:
             raise Full
         if not self.server.turns.acquire(timeout=TIMEOUT):
             raise Refused(503)
         try:
-            message = {"title": "Price alerts are on", "body": f"We\u2019ll let you know when Agile is going to drop below {pence(below)}.", "url": "/", "tag": WELCOME}
+            title, when = ("Price alerts are on", f"Agile is going to drop below {pence(wanted['below'])}") if wanted["tariff"] == AGILE else ("EDF FreePhase alerts are on", "electricity is going to be free" + (f" or below {pence(wanted['below'])}" if wanted["tariff"] == "freephaseDynamic" and wanted["below"] > 0 else ""))
+            message = {"title": title, "body": f"We\u2019ll let you know when {when}.", "url": "/", "tag": WELCOME}
             webpush.send(self.server.private, *address, message, WELCOME, WELCOME_KEPT, "high", int(time.time()), self.server.connect)
         except webpush.Failed as failed:
             # It is not a gateway's fault when the push service does not know the address.

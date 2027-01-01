@@ -22,13 +22,20 @@ def _iso(moment):
     return pd.Timestamp(moment).tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def region_file(region, made, day_ahead, low, high):
+def settled_until(starts, auction):
+    """The end of the last half hour of `starts` whose price is one of `auction`, or None."""
+    settled = starts.intersection(auction.index)
+    return _iso(settled.max() + pd.Timedelta("30min")) if len(settled) else None
+
+
+def region_file(region, made, day_ahead, low, high, auction_until=None, gaps=None):
+    """`auction_until` is up to when the prices are the hourly auction's own and not the model's: None if none are. `gaps` is what `run.gaps` found, or None if that is not known."""
     columns = [agile_from_day_ahead(series, region).round(2) for series in (day_ahead, low, high)]
     prices = [
         {"date_time": _iso(start), "agile_pred": middle, "agile_low": bottom, "agile_high": top}
         for start, middle, bottom, top in zip(day_ahead.index, *(column.tolist() for column in columns))
     ]
-    return [{"name": f"Region | {region}", "created_at": _iso(made), "prices": prices}]
+    return [{"name": f"Region | {region}", "created_at": _iso(made), "auction_until": auction_until, **({} if gaps is None else {"gaps": gaps}), "prices": prices}]
 
 
 def check(files):

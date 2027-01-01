@@ -23,7 +23,7 @@ from pathlib import Path
 from . import sources
 from .output import write_json
 from .prices import REGIONS
-from .published import HALF_HOUR, HOUR, LONDON, MINUTE, VERSION, day_of, ends, midnight, on_day, out_until, read, read_region, seconds, wanted
+from .published import HALF_HOUR, HOUR, LONDON, MINUTE, OCTOPUS, VERSION, ask_again_at, day_of, ends, midnight, on_day, out_until, read, read_region, seconds, wanted
 
 # The first day of the site's history of prices. Tariffs with few prices since then are given whole.
 FIRST = int(datetime(2024, 10, 1, tzinfo=LONDON).timestamp())
@@ -37,6 +37,8 @@ FORECAST_OLD = 8 * HOUR
 # Between requests, and how many may fail in a row before the rest is left for the next run.
 PAUSE = 0.25
 FAILURES = 5
+# In these hours only the first run asks Octopus. The others look for EDF's prices.
+EDF_ONLY = range(10, 15)
 
 
 class FileError(Exception):
@@ -48,13 +50,6 @@ class GivenUp(Exception):
 
 
 # ------------------------------------------------------------ time, as in the site's src/domain/publishing.ts
-
-
-def ask_again_at(asked):
-    """When to look again for prices that should be out and were not: every five minutes while they may come, and else each hour."""
-    day = day_of(asked)
-    opens, closes = on_day(day, 15, 30), on_day(day, 23)
-    return asked + 5 * MINUTE if opens <= asked < closes else asked + HOUR if asked >= closes else min(asked + HOUR, opens)
 
 
 def finished_months(now):
@@ -82,8 +77,8 @@ def _iso(moment):
 class Octopus:
     """Asks one thing at a time, and stops when nothing gets through."""
 
-    def __init__(self, api=sources.OCTOPUS, pause=PAUSE):
-        self.api, self.pause, self.asked, self.failed = api, pause, 0, 0
+    def __init__(self, api=sources.OCTOPUS, pause=PAUSE, tries=2, timeout=30):
+        self.api, self.pause, self.tries, self.timeout, self.asked, self.failed = api, pause, tries, timeout, 0, 0
 
     def pages(self, path, **params):
         """Each page's rows, and whether there are more."""
@@ -94,7 +89,7 @@ class Octopus:
             time.sleep(self.pause)
             self.asked += 1
             try:
-                answer = sources.get_json(f"{self.api}/{path}", {**params, "page": page}, tries=2, timeout=30)
+                answer = sources.get_json(f"{self.api}/{path}", {**params, "page": page}, tries=self.tries, timeout=self.timeout)
                 rows, more = [*answer["results"]], answer["next"] is not None
             except (sources.SourceError, KeyError, TypeError) as error:
                 # What it does not have is an answer, and says nothing of the rest.
@@ -146,7 +141,7 @@ def tidy(rows):
     except (KeyError, TypeError, ValueError) as error:
         raise FileError(f"Prices in an unexpected shape: {error!r}") from error
     if not prices:
-        raise FileError("Octopus sent no prices")
+        raise FileError("There were no prices")
     for (_, end, *_), (start, *_) in zip(prices, prices[1:]):
         if end is None or end != start:
             raise FileError(f"The prices do not follow each other at {_iso(start)}")
@@ -170,12 +165,12 @@ def pack(prices):
     return {"rows": prices}
 
 
-def due(series, now):
-    """Whether Octopus may have something new: each day, and often while prices that should be out are not."""
+def due(series, now, by=OCTOPUS):
+    """Whether there may be something new: each day, and often while prices that should be out are not."""
     if series is None or series["checked"] < midnight(now):
         return True
     # A minute early will do, as runs do not start on the second.
-    return ends(series) < out_until(now) and now >= ask_again_at(series["checked"]) - MINUTE
+    return ends(series) < out_until(now, by) and now >= ask_again_at(series["checked"], by) - MINUTE
 
 
 # ------------------------------------------------------------ files
@@ -327,9 +322,12 @@ class Writer:
             if path.name[0] in self.regions and path.name not in named and time.time() - path.stat().st_mtime > 24 * HOUR:
                 path.unlink()
 
-    def run(self):
-        # Every run looks for late prices and a new forecast. All else is for the first of each hour, or of the day.
-        full = self.now % HOUR < 5 * MINUTE or any(not file or file["made"] < midnight(self.now) for file in self.files.values())
+    def ask(self):
+        first = self.now % HOUR < 5 * MINUTE
+        if not first and datetime.fromtimestamp(self.now, LONDON).hour in EDF_ONLY and any(self.files.values()):
+            return
+        # Every other run looks for late prices. All else is for the first of each hour, or of the day.
+        full = first or any(not file or file["made"] < midnight(self.now) for file in self.files.values())
         try:
             self.refresh_products()
             self.regions = [region for region in REGIONS if self.files[region]]
@@ -343,6 +341,10 @@ class Writer:
         except GivenUp as error:
             self.problems.append(str(error))
             logging.error("%s", error)
+
+    def run(self):
+        self.ask()
+        # Every run takes in a new forecast.
         self.regions = [region for region in REGIONS if self.files[region]]
         for region in self.regions:
             self.write(region)

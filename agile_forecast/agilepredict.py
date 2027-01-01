@@ -6,8 +6,8 @@ prices/forecast_features.py, prices/management/commands/update.py and
 config/utils.py. MIT licence, in LICENSE.
 
 Only what the forecast does not depend on is left out: the database, the plots,
-the cross-validation score that its site shows, and the reasons it gives for
-each price. Keep it the same as the original.
+the cross-validation score that its site shows, the reasons it gives for each
+price, and its band: model.py has one of ours. Keep it the same as the original.
 tests/test_agilepredict.py checks it against what the original gave.
 """
 
@@ -16,7 +16,6 @@ import pandas as pd
 from catboost import CatBoostRegressor
 from lightgbm import LGBMRegressor
 from sklearn.ensemble import ExtraTreesRegressor
-from sklearn.model_selection import train_test_split
 
 # Its set `full_fr_eu`, in use on its site since 13 December 2026, and with residual demand since the 22nd.
 FEATURES = [
@@ -30,7 +29,6 @@ FEATURES = [
 ]  # fmt: skip
 MAX_DAYS = 60
 MIN_FORECAST_ROWS = 200
-MAX_TEST_X = 10000
 
 EXTRA_TREES_REGRESSOR_PARAMS = {
     "n_estimators": 700,
@@ -180,15 +178,6 @@ def build_training_data(df, training_forecasts, prices, features, max_days):
     return train_X, train_y
 
 
-def build_holdout_data(df, training_forecasts, prices, max_days):
-    test_X = df[~df["forecast_id"].isin(training_forecasts.index)]
-    test_X = test_X[test_X.index > test_X["ag_start"]]
-    test_X = test_X[test_X["days_ago"] < max_days]
-    test_X = test_X.merge(prices["day_ahead"], left_index=True, right_index=True)
-    test_y = test_X["day_ahead"]
-    return test_X, test_y
-
-
 # ------------------------------------------------------------ prices/management/commands/update.py
 
 
@@ -208,7 +197,8 @@ def sample_weights(train_y):
     return np.maximum(1.0, _z.abs())
 
 
-def fit_day_ahead_ensemble(train_X, train_y, sample_weights):
+def fit_day_ahead_ensemble(train_X, train_y, sample_weights, forest=EXTRA_TREES_REGRESSOR_PARAMS):
+    """`forest` is not AgilePredict's: it always has the same parameters."""
     cat = CatBoostRegressor(**CATBOOST_PARAMS)
     cat.fit(train_X, train_y, sample_weight=sample_weights)
 
@@ -216,7 +206,7 @@ def fit_day_ahead_ensemble(train_X, train_y, sample_weights):
     lgbm.fit(train_X, train_y, sample_weight=sample_weights)
 
     col_medians = train_X.median()
-    et = ExtraTreesRegressor(**EXTRA_TREES_REGRESSOR_PARAMS)
+    et = ExtraTreesRegressor(**forest)
     et.fit(train_X.fillna(col_medians), train_y, sample_weight=sample_weights)
     return [cat, lgbm, MedianImputedModel(et, col_medians)]
 
@@ -224,61 +214,6 @@ def fit_day_ahead_ensemble(train_X, train_y, sample_weights):
 def predict_day_ahead_ensemble(models, features):
     preds = np.column_stack([m.predict(features) for m in models])
     return preds.mean(axis=1)
-
-
-def holdout_results(models, test_X, test_y, features):
-    """What the band is worked out from."""
-    if len(test_X) > MAX_TEST_X:
-        # The original does not say which rows to take, so its band changes a little by chance.
-        _, test_X, _, _ = train_test_split(test_X, test_y, test_size=MAX_TEST_X, random_state=42)
-    results = test_X[["dt", "day_ahead"]].copy()
-    results["pred"] = predict_day_ahead_ensemble(models, test_X[features])
-    return results
-
-
-def compute_horizon_quantiles(results, bins=(6, 12, 24, 36, 48)):
-    """
-    Compute empirical p10/p90 of (actual - predicted) residuals, binned by forecast horizon.
-    Returns dict mapping upper-edge hours -> (p10_offset, p90_offset).
-    """
-    residuals = results["day_ahead"] - results["pred"]
-    hours = results["dt"] * 24
-    global_p10 = float(np.percentile(residuals, 10))
-    global_p90 = float(np.percentile(residuals, 90))
-    horizon_q = {}
-    prev = 0
-    for upper in list(bins) + [np.inf]:
-        mask = (hours > prev) & (hours <= upper)
-        if mask.sum() >= 5:
-            horizon_q[upper] = (float(np.percentile(residuals[mask], 10)), float(np.percentile(residuals[mask], 90)))
-        else:
-            horizon_q[upper] = (global_p10, global_p90)
-        prev = upper
-    return horizon_q
-
-
-def add_intervals(fc, horizon_q):
-    """`day_ahead_low` and `day_ahead_high`. Without quantiles, for want of past forecasts to test on, they are 10% either side.
-
-    The original also predicts with each member of a weather ensemble, and widens the band to take those in before it is
-    smoothed. They differ only in British weather, which is not in FEATURES, so each gives the forecast itself.
-    """
-    if horizon_q is None:
-        fc["day_ahead_low"] = fc["day_ahead"] * 0.9
-        fc["day_ahead_high"] = fc["day_ahead"] * 1.1
-        return fc
-    sorted_keys = sorted(horizon_q)
-    fc_hours = fc["dt"] * 24
-    for side, case in enumerate(["low", "high"]):
-        offsets = fc_hours.apply(lambda h: next((horizon_q[k] for k in sorted_keys if h <= k), horizon_q[sorted_keys[-1]])[side])
-        fc[f"day_ahead_{case}"] = fc["day_ahead"] + offsets
-    fc["day_ahead_low"] = fc[["day_ahead", "day_ahead_low"]].min(axis=1)
-    fc["day_ahead_high"] = fc[["day_ahead", "day_ahead_high"]].max(axis=1)
-    for case in ["low", "high"]:
-        fc[f"day_ahead_{case}"] = fc[f"day_ahead_{case}"].rolling(3, center=True).mean().bfill().ffill()
-    fc["day_ahead_low"] = fc[["day_ahead", "day_ahead_low"]].min(axis=1)
-    fc["day_ahead_high"] = fc[["day_ahead", "day_ahead_high"]].max(axis=1)
-    return fc
 
 
 def carry_last_miss(prices, index, model):
@@ -296,13 +231,3 @@ def carry_last_miss(prices, index, model):
     hours = (index - end).total_seconds() / 3600
     correction[hours >= 0] = 0.4 * miss.mean() * np.exp(-hours[hours >= 0] / 48)
     return correction
-
-
-def add_known_prices(fc, agile, auction):
-    """Real prices take the place of the model's: Octopus's with 1 GBP/MWh either side, and after them the hourly auction's with 5."""
-    for prices, shift in ((auction, 5), (agile, 1)):
-        known = prices.reindex(fc.index).dropna()
-        fc.loc[known.index, "day_ahead"] = known
-        fc.loc[known.index, "day_ahead_low"] = known - shift
-        fc.loc[known.index, "day_ahead_high"] = known + shift
-    return fc

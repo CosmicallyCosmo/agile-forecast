@@ -3,7 +3,8 @@
 A private benchmark only. AgilePredict offers its forecasts for private,
 non-commercial use, so what this keeps has a file of its own in a folder that
 nginx does not serve. It is never shown, and never used to train or adjust the
-model: no other part of the package reads it. `log` asks AgilePredict once.
+model. Besides this, only summary.py reads it, for an email to whoever runs the
+server. `log` asks AgilePredict once.
 """
 
 import json

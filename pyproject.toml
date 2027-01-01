@@ -6,7 +6,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 # The bundle also checks this: train and predict need the same Python.
 requires-python = "==3.12.*"
-dependencies = ["numpy", "pandas", "scipy", "scikit-learn", "catboost", "lightgbm", "joblib", "cryptography"]
+dependencies = ["numpy", "pandas", "scipy", "scikit-learn", "catboost", "lightgbm", "joblib", "cryptography", "python-dateutil"]
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -20,6 +20,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["agile_forecast"]
+package-data = { agile_forecast = ["*.json", "chronos_LICENSE.txt"] }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

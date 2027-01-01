@@ -8,6 +8,7 @@ import math
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 VERSION = 1
@@ -42,6 +43,19 @@ ALSO = ("SILVER-25-09-02",)
 # ------------------------------------------------------------ time, as in the site's src/domain/publishing.ts
 
 
+class Publishing(NamedTuple):
+    """When a supplier's prices for tomorrow are looked for: from what time in London, and how often until 23:00."""
+
+    hour: int
+    minute: int
+    every: int
+
+
+OCTOPUS = Publishing(15, 30, 5 * MINUTE)
+# EDF goes by the auction that is out at about 10:00. On 29 December 2026 its prices came between 10:17 and 11:09.
+EDF = Publishing(10, 0, 10 * MINUTE)
+
+
 def day_of(moment):
     return datetime.fromtimestamp(moment, LONDON).date()
 
@@ -54,10 +68,20 @@ def midnight(now, days=0):
     return on_day(day_of(now) + timedelta(days=days))
 
 
-def out_until(now):
-    """The end of what should be out by now. Tomorrow's prices are looked for from 15:30, and Agile's stop at 23:00."""
-    day = day_of(now)
-    return on_day(day + timedelta(days=1) if now >= on_day(day, 15, 30) else day, 23)
+def opens(now, by):
+    return on_day(day_of(now), by.hour, by.minute)
+
+
+def out_until(now, by=OCTOPUS):
+    """The end of what should be out by now. Agile's prices stop at 23:00, and so do EDF's."""
+    return on_day(day_of(now) + timedelta(days=now >= opens(now, by)), 23)
+
+
+def ask_again_at(asked, by=OCTOPUS):
+    """When to look again for prices that should be out and were not: often while they may come, and else each hour."""
+    if asked < opens(asked, by):
+        return min(asked + HOUR, opens(asked, by))
+    return asked + (by.every if asked < on_day(day_of(asked), 23) else HOUR)
 
 
 def seconds(text):

@@ -2,7 +2,8 @@
 
 `train` writes a bundle and `predict` reads one, so another model can take this
 one's place. What happens in between is AgilePredict's: see agilepredict.py.
-It has one input more than AgilePredict, where the archive has it: see continent.py.
+It has thirteen inputs more than AgilePredict, where the archive has them: see continent.py, residual.py and shape.py.
+Half of the forecast is of a second set of its models that learns from years and not weeks: see `daily_forecasts` and `fit_long`.
 """
 
 import hashlib
@@ -18,7 +19,7 @@ from pathlib import Path
 import joblib
 import pandas as pd
 
-from . import agilepredict, continent
+from . import agilepredict, continent, residual, shape
 from .prices import LONDON, day_ahead_from_agile
 
 # The inputs worked out from the time alone.
@@ -29,9 +30,9 @@ HORIZON = pd.Timedelta("14D")
 # The site shows 7 days, from the one it is looked at in. That can be the day after the update, so it takes one more.
 SHOWN_DAYS = 8
 # AgilePredict makes no forecast for a half hour without these. It lets the trees see a gap in the others.
-NEEDED = ("bm_wind", "gas_ttf")
+NEEDED = ["bm_wind", "gas_ttf"]
 # The inputs that a half hour without one is not predicted from: the trees would take the gap for a very low figure.
-GAPS = ("resid_demand", "gas_ttf", "de_resid")
+GAPS = ("resid_demand", "gas_ttf", "de_resid", *residual.AREAS)
 # Where the price of gas comes from: `yahoo`, which AgilePredict uses, or `national-gas`. A model learns from only one.
 GAS = os.environ.get("AGILE_GAS", "national-gas")
 if GAS not in ("yahoo", "national-gas"):
@@ -41,10 +42,32 @@ if GAS not in ("yahoo", "national-gas"):
 TRAIN_DAYS = int(os.environ.get("AGILE_TRAIN_DAYS", agilepredict.MAX_DAYS))
 if TRAIN_DAYS < 1:
     raise SystemExit(f"AGILE_TRAIN_DAYS is {TRAIN_DAYS}, and has to be at least 1")
+# Half of the forecast is of a second set of the same models, which learns from one forecast a day of all the past in the
+# archive, up to this many days. 0 leaves it out. README.md says what it is worth.
+LONG_DAYS = int(os.environ.get("AGILE_LONG_DAYS", 730))
+# With fewer days than this in the archive there is no second set. It was tested with 240 and more.
+LONG_LEAST = 200
+# Its forest gets larger leaves, or it would take a lot of memory: there are up to 35,000 half hours to learn from.
+LONG_FOREST = agilepredict.EXTRA_TREES_REGRESSOR_PARAMS | {"min_samples_leaf": 40}
+# What the second set says alone is only told from a past of this many days, as `cheap` in shadow.py was tested with a year or more.
+ALONE_LEAST = 330
+# Forecasts of the residual load of Germany, France and Britain from three weather models: see residual.py. 0 leaves them out.
+RESIDUAL = os.environ.get("AGILE_RESIDUAL", "1") != "0"
+# How each half hour compares with the rest of its day: see shape.py. It needs the residual loads. 0 leaves it out.
+SHAPE = os.environ.get("AGILE_SHAPE", "1") != "0"
 # How long a price of gas can stand in for the next. It covers a long weekend.
 GAS_USABLE = pd.Timedelta("6D")
 PRICES = ["day_ahead", "day_ahead_low", "day_ahead_high"]
-FORMAT = 5
+# How far below and above the forecast the real price of a half hour may be, in GBP/MWh: a tenth of them were further out
+# on each side. By how many days in London after the forecast the half hour is. From the forecasts of 28 September to
+# 26 December 2026, made again with `remake-record`. They held 84% to 88% of the prices of the 84 days before
+# those, which were calmer. AgilePredict's band, from how the model did on half hours near those it learnt from, held 47% to 53%.
+BAND = {1: (24, 21), 2: (30, 27), 3: (34, 31), 4: (40, 32), 5: (53, 36), 6: (55, 37)}
+# The same for the hourly auction's price, against the half-hourly one that Agile follows, since October 2026.
+AUCTION_BAND = (13, 12)
+# Octopus's own price is certain. This is AgilePredict's.
+AGILE_BAND = (1, 1)
+FORMAT = 8
 LIBRARIES = ("numpy", "pandas", "scipy", "scikit-learn", "catboost", "lightgbm", "joblib")
 
 
@@ -172,7 +195,21 @@ def inputs(archive, moment, missing=None, late=HALF_HOUR):
     # Ours, and not among AgilePredict's inputs: what continent.py said at this run, or else at the one before.
     german = archive.as_of("continent", moment, continent.MAX_AGE)
     frame["de_resid"] = float("nan") if german is None else german["de_resid"].reindex(frame.index)
+    said = residual.release(archive, moment) if RESIDUAL else None
+    for area in residual.AREAS:
+        frame[area] = float("nan") if said is None else said[area].reindex(frame.index)
     return frame.dropna(subset=["solar", "emb_wind", "demand"])
+
+
+def next_day(made):
+    """From when to when AgilePredict learns from a forecast: the 24 hours from 22:00 in London."""
+    start = made.tz_convert(LONDON).normalize() + pd.Timedelta("22h")
+    return start, start + pd.Timedelta("24h")
+
+
+def with_shape(frame, now):
+    """`frame`, the forecast of `now`, with the shape of each day. What is left of today is kept apart: the tests that chose these inputs began with tomorrow."""
+    return shape.add(frame, frame.index, days_ahead(frame.index, now) >= 1)
 
 
 def past_forecasts(archive, now, cache=None):
@@ -195,10 +232,46 @@ def past_forecasts(archive, now, cache=None):
         frame = cache[made]
         for needed in NEEDED:
             frame = frame.dropna(subset=needed) if frame[needed].notna().any() else frame
-        data.append(frame.assign(forecast_id=len(forecasts)).rename_axis("date_time").reset_index())
+        start, end = next_day(made)
+        data.append(frame.assign(forecast_id=len(forecasts), learnt=(frame.index >= start) & (frame.index < end)).rename_axis("date_time").reset_index())
     if not data:
         return None, None
-    return pd.concat(data, ignore_index=True), pd.DataFrame(forecasts)
+    data = pd.concat(data, ignore_index=True)
+    learnt = data.pop("learnt")
+    if SHAPE:
+        # Only within the 24 hours that are learnt from, as for the second set.
+        data = data.join(shape.add(data[learnt], data.loc[learnt, "date_time"], data.loc[learnt, "forecast_id"]).filter(shape.COLUMNS))
+    return data, pd.DataFrame(forecasts)
+
+
+def daily_forecasts(archive, now, cache=None):
+    """As `past_forecasts`, for the second set of models: of all the past up to LONG_DAYS, only what is learnt from.
+
+    That is one forecast a day, the one nearest 16:15, and of it the 24 hours from 22:00. AgilePredict chooses them in the
+    same way, but only after it has put together the inputs of every run, for which two years are too many.
+    """
+    cache = {} if cache is None else cache
+    chosen = {}
+    for made in archive.run_times(now - pd.Timedelta(days=LONG_DAYS), now - pd.Timedelta("1s")):
+        local = made.tz_convert(LONDON).tz_localize(None)
+        away = abs(local - local.normalize() - pd.Timedelta("16h15min"))
+        if agilepredict.is_scheduled_forecast_name(f"{local:%Y-%m-%d %H:%M}") and (local.normalize() not in chosen or away < chosen[local.normalize()][0]):
+            chosen[local.normalize()] = away, made
+    data, forecasts = [], []
+    for _, made in chosen.values():
+        if (made, "next day") not in cache:
+            frame = cache[made] if made in cache else inputs(archive, made)
+            start, end = next_day(made)
+            cache[made, "next day"] = None if frame is None else frame[(frame.index >= start) & (frame.index < end)].dropna(subset=NEEDED)
+        frame = cache[made, "next day"]
+        if frame is None or not len(frame):
+            continue
+        forecasts.append({"id": len(forecasts) + 1, "name": f"{made.tz_convert(LONDON):%Y-%m-%d %H:%M}"})
+        data.append(frame.assign(forecast_id=len(forecasts)).rename_axis("date_time").reset_index())
+    if not forecasts:
+        return None, None
+    data = pd.concat(data, ignore_index=True)
+    return shape.add(data, data["date_time"], data["forecast_id"]) if SHAPE else data, pd.DataFrame(forecasts)
 
 
 # ------------------------------------------------------------ training and predicting
@@ -208,53 +281,94 @@ def features_for(frame, data):
     """The model's inputs that each half hour of `frame` can be predicted from, after learning from `data`.
 
     That is all of them where AgilePredict would make a forecast. It would not without one of NEEDED, nor with an input that
-    no past forecast has. Germany's residual load is ours, and is among them only if a past forecast has it: an archive
-    without it gives AgilePredict's inputs and no more.
+    no past forecast has. The residual loads and the shape of the day are ours, and each is among them only if a past forecast
+    has it: an archive without them gives AgilePredict's inputs and no more.
     """
     learnable = data.notna().any()
     there = pd.DataFrame({name: name in TIME or bool(learnable.get(name, False)) for name in agilepredict.FEATURES}, index=frame.index)
     there["gas_ttf"] &= frame["gas_ttf"].notna()
     there["resid_demand"] = frame["bm_wind"].notna() & bool(learnable["bm_wind"])
-    if bool(learnable.get("de_resid", False)) and "de_resid" in frame:
-        there["de_resid"] = frame["de_resid"].notna()
+    for name in ("de_resid", *residual.AREAS):
+        if bool(learnable.get(name, False)) and name in frame:
+            there[name] = frame[name].notna()
+    # It needs no gap of its own in GAPS: a half hour that lacks one of the forecasts it is made of gets a fit without both.
+    if set(shape.COLUMNS) <= set(data) and set(shape.NEEDED) <= set(there):
+        there = there.assign(**dict.fromkeys(shape.COLUMNS, there[shape.NEEDED].all(axis=1)))
     return there
 
 
-def fit(data, forecasts, agile, auction, bank_holidays, now, features):
-    """AgilePredict's steps, from the tables of past forecasts and prices to the trees and what the band is made from."""
+def fit(data, forecasts, agile, auction, bank_holidays, now, features, daily=(None, None)):
+    """AgilePredict's steps, from the tables of past forecasts and prices to the trees. `daily` is what `daily_forecasts` gave, for the second set of models."""
     prices = pd.concat([agile, auction]).rename("day_ahead").to_frame()
     df, ff = agilepredict.build_forecast_frame(data, agilepredict.keep_forecasts(forecasts, now, TRAIN_DAYS), bank_holidays, now)
     ff_train = agilepredict.select_daily_training_forecasts(ff)
     train_X, train_y = agilepredict.build_training_data(df, ff_train, prices, features, TRAIN_DAYS)
     models = agilepredict.fit_day_ahead_ensemble(train_X, train_y, agilepredict.sample_weights(train_y))
-    test_X, test_y = agilepredict.build_holdout_data(df, ff_train, prices, TRAIN_DAYS)
-    quantiles = agilepredict.compute_horizon_quantiles(agilepredict.holdout_results(models, test_X, test_y, features)) if len(test_X) > 10 else None
-    return {"models": models, "features": features, "quantiles": quantiles, "examples": len(train_X)}
+    # Without a price of gas to multiply by, the second set could say nothing.
+    long = fit_long(*daily, agile, auction, bank_holidays, now, features) if daily[0] is not None and "gas_ttf" in features else None
+    return {"models": models, "long": long, "features": features, "examples": len(train_X)}
+
+
+def long_examples(data, forecasts, agile, auction, bank_holidays, now, features):
+    """What the second set of models learns from: the price as a multiple of the price of gas, which makes one of two years ago comparable with today's."""
+    prices = pd.concat([agile, auction]).rename("day_ahead").to_frame()
+    df, ff = agilepredict.build_forecast_frame(data, forecasts, bank_holidays, now)
+    train_X, train_y = agilepredict.build_training_data(df, ff, prices, features, LONG_DAYS)
+    return train_X, train_y / train_X["gas_ttf"]
+
+
+def fit_long(data, forecasts, agile, auction, bank_holidays, now, features):
+    """The second set of models."""
+    train_X, train_y = long_examples(data, forecasts, agile, auction, bank_holidays, now, features)
+    return agilepredict.fit_day_ahead_ensemble(train_X, train_y, agilepredict.sample_weights(train_y), LONG_FOREST)
 
 
 def train(archive, now, frame, bank_holidays, past=False, cache=None):
     """Learns from the forecasts before `now`. Gives one fit, on every input, if `frame`, the one to predict from, has what AgilePredict needs.
 
-    Half hours of `frame` that lack the wind forecast, the gas price or Germany's residual load get one more fit without it,
+    Half hours of `frame` that lack the wind forecast, the gas price or a residual load get one more fit without it,
     just for them, because the trees would take the gap for a very low figure.
     """
+    cache = {} if cache is None else cache
     data, forecasts = past_forecasts(archive, now, cache)
     if data is None:
         raise ValueError("The archive has no past forecasts to learn from")
     agile, auction = known_prices(archive, now, past)
-    there = features_for(frame, data).drop_duplicates()
+    there = features_for(with_shape(frame, now), data).drop_duplicates()
     sets = sorted(([name for name in there if row[name]] for _, row in there.iterrows()), key=len, reverse=True)
-    return [fit(data, forecasts, agile, auction, bank_holidays, now, features) for features in sets]
+    daily = daily_forecasts(archive, now, cache) if LONG_DAYS else (None, None)
+    days = 0 if daily[1] is None else len(daily[1])
+    if days < LONG_LEAST:
+        daily = None, None
+    return [fit(data, forecasts, agile, auction, bank_holidays, now, features, daily) | {"past_days": days} for features in sets]
+
+
+def why_no_long(fitted):
+    """Why this fit does without the second set of models. None if it has it, or if the settings leave it out."""
+    if fitted["long"] or not LONG_DAYS:
+        return None
+    # A bundle of an earlier version does not say how many days there were.
+    days = fitted.get("past_days")
+    if days is not None and days < LONG_LEAST:
+        return f"the archive has forecasts of {days} days, and it needs {LONG_LEAST}"
+    return "the forecast has no price of gas" if "gas_ttf" not in fitted["features"] else "the last model was made without it"
+
+
+def way(trained):
+    """In a few words, what `trained` forecasts with. Forecasts made in different ways miss in different ways, so shadow.py doesn't learn from them together."""
+    parts = {"years": trained[0]["long"], "residual loads": set(residual.AREAS) & set(trained[0]["features"]), "shape of the day": set(shape.COLUMNS) & set(trained[0]["features"])}
+    return ", ".join(["weeks", *(name for name, there in parts.items() if there)])
 
 
 def predict(trained, frame, bank_holidays, now):
-    """The day-ahead price of each half hour of `frame`, with the band, before the known prices play a part.
+    """The day-ahead price of each half hour of `frame`, before the known prices play a part.
 
+    `by_years` is what the second set of models says alone. It is only for shadow.py.
     Each half hour gets the first fit that it has the needed inputs of, or else the last.
     """
     # AgilePredict's table of past forecasts is in UTC and its latest forecast in London's time, so its weekend begins at
     # another moment in each in summer. This is the latest.
-    fc = agilepredict.add_latest_forecast_features(frame.tz_convert(LONDON), bank_holidays, now).tz_convert("UTC")
+    fc = agilepredict.add_latest_forecast_features(with_shape(frame, now).tz_convert(LONDON), bank_holidays, now).tz_convert("UTC")
     result, left = None, pd.Series(True, index=fc.index)
     for fitted in trained:
         part = fc.copy()
@@ -262,22 +376,49 @@ def predict(trained, frame, bank_holidays, now):
             # LightGBM's own.
             warnings.filterwarnings("ignore", message="X does not have valid feature names")
             part["day_ahead"] = agilepredict.predict_day_ahead_ensemble(fitted["models"], fc[fitted["features"]])
-        part = agilepredict.add_intervals(part, fitted["quantiles"])
+            part["by_years"] = float("nan")
+            if fitted["long"]:
+                long = agilepredict.predict_day_ahead_ensemble(fitted["long"], fc[fitted["features"]]) * fc["gas_ttf"]
+                part["day_ahead"] = (part["day_ahead"] + long).div(2).where(long.notna(), part["day_ahead"])
+                # A bundle of an earlier version does not say how many days there were.
+                if (fitted.get("past_days") or 0) >= ALONE_LEAST:
+                    part["by_years"] = long
         result = part if result is None else result.where(~left, part)
         gaps = [name for name in GAPS if name in fitted["features"]]
         left &= fc[gaps].isna().any(axis=1)
     return result
 
 
-def finish(fc, agile, auction, earlier):
-    """Carries the last miss forward and puts known prices in place of the model's. `earlier` gives what the model said in the last run between two times."""
+def days_ahead(starts, now):
+    """How many days in London after `now` each half hour is."""
+    return (starts.tz_convert(LONDON).tz_localize(None).normalize() - now.tz_convert(LONDON).tz_localize(None).normalize()).days
+
+
+def finish(fc, agile, auction, earlier, now):
+    """Carries the last miss forward, puts known prices in place of the model's, and adds the band. `earlier` gives what the model said in the last run between two times."""
     prices = pd.concat([agile, auction])
     end = prices.index[-1] + HALF_HOUR
     correction = agilepredict.carry_last_miss(prices, fc.index, earlier(end - pd.Timedelta("72h"), end - pd.Timedelta("40h")))
     fc = fc.copy()
-    for name in PRICES:
-        fc[name] += correction
-    return agilepredict.add_known_prices(fc, agile, auction)
+    fc["day_ahead"] += correction
+    # Today's prices are known, unless Octopus is late. Nothing measured how far out those after the sixth day are.
+    band = pd.DataFrame([BAND[min(max(days, 1), max(BAND))] for days in days_ahead(fc.index, now)], index=fc.index, columns=["below", "above"], dtype=float)
+    # Octopus's prices after the auction's, as they are the ones that are charged.
+    for known, sides in ((auction, AUCTION_BAND), (agile, AGILE_BAND)):
+        known = known.reindex(fc.index).dropna()
+        fc.loc[known.index, "day_ahead"] = known
+        band.loc[known.index] = sides
+    fc["day_ahead_low"], fc["day_ahead_high"] = fc["day_ahead"] - band["below"], fc["day_ahead"] + band["above"]
+    return fc
+
+
+def with_price(fc, price):
+    """The forecast `fc` with another `price` in it, and the range around that, as wide as before. The half hours that `price` lacks stay."""
+    moved = (price - fc["day_ahead"]).reindex(fc.index).fillna(0.0)
+    fc = fc.assign(**{name: fc[name] + moved for name in PRICES})
+    # To the last digit.
+    fc.loc[price.index, "day_ahead"] = price
+    return fc
 
 
 # ------------------------------------------------------------ the bundle
@@ -291,28 +432,38 @@ def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _parts(count):
+    """The files of a bundle with the fits of `train`, one each. Reading a file takes twice the memory of what is in it, and
+    all of them in one took more than the service has when there were five.
+    """
+    return [f"models.{i}.joblib" for i in range(count)]
+
+
 def save_bundle(path, trained, now):
     """Writes one file with what `train` gave and a description that says how to check it, in one step."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
-        models_file = Path(work) / "models.joblib"
-        joblib.dump(trained, models_file, compress=3)
+        parts = _parts(len(trained))
+        for part, fitted in zip(parts, trained):
+            joblib.dump(fitted, Path(work) / part, compress=3)
         about = {
             "format": FORMAT,
             "trained_at": now.isoformat(),
             "gas": GAS,
             "train_days": TRAIN_DAYS,
+            "long_days": LONG_DAYS if trained[0]["long"] else 0,
+            "past_days": trained[0]["past_days"],
             "features": [fitted["features"] for fitted in trained],
             "examples": trained[0]["examples"],
             "versions": versions(),
-            "sha256": _digest(models_file),
+            "sha256": [_digest(Path(work) / part) for part in parts],
         }
         (Path(work) / "about.json").write_text(json.dumps(about, indent=2))
         partial = Path(work) / "bundle.tar"
         with tarfile.open(partial, "w") as bundle:
-            bundle.add(Path(work) / "about.json", "about.json")
-            bundle.add(models_file, "models.joblib")
+            for name in ("about.json", *parts):
+                bundle.add(Path(work) / name, name)
         partial.replace(path)
 
 
@@ -324,13 +475,16 @@ def load_bundle(path):
     """
     try:
         with tempfile.TemporaryDirectory() as work, tarfile.open(path) as bundle:
-            if sorted(bundle.getnames()) != ["about.json", "models.joblib"]:
-                raise BundleError("The bundle does not have the two files it should")
-            bundle.extractall(work, filter="data")
-            about = json.loads((Path(work) / "about.json").read_text())
+            if "about.json" not in bundle.getnames():
+                raise BundleError("The bundle does not say what is in it")
+            about = json.load(bundle.extractfile("about.json"))
             if about.get("format") != FORMAT:
                 raise BundleError(f"The bundle has format {about.get('format')}, and this program reads {FORMAT}")
-            if _digest(Path(work) / "models.joblib") != about.get("sha256"):
+            parts = _parts(len(bundle.getnames()) - 1)
+            if not parts or sorted(bundle.getnames()) != sorted(["about.json", *parts]):
+                raise BundleError("The bundle does not have the files it should")
+            bundle.extractall(work, filter="data")
+            if [_digest(Path(work) / part) for part in parts] != about.get("sha256"):
                 raise BundleError("The models do not match their checksum")
             if about["gas"] != GAS:
                 raise BundleError(f"The bundle learnt from gas prices of {about['gas']}, and the setting is {GAS}")
@@ -338,6 +492,6 @@ def load_bundle(path):
             different = [f"{name} {made} (here {here.get(name)})" for name, made in about["versions"].items() if here.get(name) != made]
             if different:
                 raise BundleError("The bundle was made with " + ", ".join(different))
-            return joblib.load(Path(work) / "models.joblib"), pd.Timestamp(about["trained_at"])
+            return [joblib.load(Path(work) / part) for part in parts], pd.Timestamp(about["trained_at"])
     except (OSError, tarfile.TarError, ValueError, KeyError) as error:
         raise BundleError(f"{path} could not be read: {error}") from error
